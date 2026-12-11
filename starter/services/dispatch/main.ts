@@ -6,10 +6,12 @@ import { COURIER_POSITIONS_KEY, redis } from '../../lib/redis.ts';
 import { connectBus, publish, subscribe } from '../../lib/bus.ts';
 import { callPartner } from '../../lib/http.ts';
 import type { Location, OrderSnapshot } from '../../lib/types.ts';
-import { travelSeconds, travelSecondsVia } from './eta.ts';
+
+import { Piscina } from 'piscina';
 
 const RETRY_EVERY_MS = 1000;
 const ETA_REFRESH_EVERY_MS = 5000;
+
 
 /** Commandes en attente d'une place en cuisine ou d'un livreur, réessayées périodiquement. */
 const waiting: { step: 'kitchen' | 'courier'; order: OrderSnapshot }[] = [];
@@ -94,11 +96,24 @@ async function assignCourier(order: OrderSnapshot) {
   const positions = await Promise.all(couriers.map((c) => courierPosition(c)));
 
   // Le livreur qui livrera le plus tôt : rejoindre le restaurant puis le client.
+
   let best: { courierId: string; etaSeconds: number } | undefined;
-  couriers.forEach((courier, i) => {
-    const etaSeconds = travelSecondsVia(positions[i]!, restaurantLocation, order.deliveryLocation);
-    if (!best || etaSeconds < best.etaSeconds) best = { courierId: courier.id, etaSeconds };
+  function choose(etas: { courierId: string; etaSeconds: number }[]) {
+    for (const eta of etas) {
+      if (!best || eta.etaSeconds < best.etaSeconds) best = eta;
+    }
+
+    return best!;
+  }
+
+  const worker = new URL('./eta-worker.ts', import.meta.url);
+  const etaPool = new Piscina({
+    filename: worker.href,
+    maxThreads: 2,
   });
+  const etas = await etaPool.run(({ candidates: couriers, restaurant: restaurantLocation, delivery: order.deliveryLocation }));
+  choose(etas);
+
   const chosen = best!;
 
   await pool.query('UPDATE couriers SET available = false WHERE id = $1', [chosen.courierId]);
